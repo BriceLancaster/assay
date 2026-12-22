@@ -170,6 +170,111 @@ def test_body_without_choices_is_contract_violation():
         backend.generate("p", seed=0, max_tokens=8)
 
 
+def reasoning_body(*, content=None, reasoning_content=None, reasoning=None,
+                   finish_reason="length", usage=None):
+    """A chat completion whose visible content may be null.
+
+    Reasoning servers (Basalt, llama.cpp, vLLM, DeepSeek) put thinking on
+    ``reasoning_content`` or ``reasoning`` and leave ``content`` null when
+    the generation budget is spent before any visible token is emitted.
+    """
+    message = {"role": "assistant", "content": content}
+    if reasoning_content is not None:
+        message["reasoning_content"] = reasoning_content
+    if reasoning is not None:
+        message["reasoning"] = reasoning
+    choice = {"index": 0, "message": message, "finish_reason": finish_reason}
+    body = {"object": "chat.completion", "choices": [choice]}
+    if usage is not None:
+        body["usage"] = usage
+    return body
+
+
+def generate_from(body):
+    post = RecordingPost(body=body)
+    backend = OpenAICompat(
+        "http://x:8080/v1", "m", http_post=post, http_get=forbidden_get
+    )
+    return backend.generate("p", seed=0, max_tokens=1)
+
+
+def test_null_content_with_reasoning_content_is_empty_visible_text():
+    # The live Basalt failure: max_tokens=1 spent on reasoning, so the
+    # visible channel is empty and the thinking sits beside it. Probes
+    # measure the VISIBLE channel; empty text is the honest reading,
+    # not an infrastructure failure.
+    reply = generate_from(
+        reasoning_body(
+            content=None,
+            reasoning_content="The",
+            finish_reason="length",
+            usage={"prompt_tokens": 1917, "completion_tokens": 1},
+        )
+    )
+
+    assert reply.text == ""
+    assert reply.stop_reason == "length"
+    assert reply.tokens_in == 1917
+    assert reply.tokens_out == 1
+    assert reply.raw["choices"][0]["message"]["reasoning_content"] == "The"
+
+
+def test_null_content_with_reasoning_field_is_empty_visible_text():
+    # vLLM / OpenRouter / some Basalt replies use ``reasoning`` rather
+    # than ``reasoning_content``. Same visible-channel rule.
+    reply = generate_from(
+        reasoning_body(content=None, reasoning="The", finish_reason="length")
+    )
+
+    assert reply.text == ""
+    assert reply.stop_reason == "length"
+
+
+def test_visible_content_wins_when_reasoning_is_also_present():
+    reply = generate_from(
+        reasoning_body(
+            content="ok",
+            reasoning_content="thinking first",
+            finish_reason="stop",
+        )
+    )
+
+    assert reply.text == "ok"
+    assert reply.stop_reason == "stop"
+
+
+def test_missing_content_with_reasoning_content_is_empty_visible_text():
+    body = reasoning_body(reasoning_content="The", finish_reason="length")
+    del body["choices"][0]["message"]["content"]
+
+    reply = generate_from(body)
+
+    assert reply.text == ""
+    assert reply.stop_reason == "length"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        reasoning_body(content=None),  # null content, no reasoning either
+        reasoning_body(content=None, reasoning_content=None, reasoning=None),
+        chat_body(text=None),
+        {"object": "chat.completion", "choices": [
+            {"index": 0, "message": {"role": "assistant"}, "finish_reason": "stop"}
+        ]},
+        chat_body(text=12),
+        chat_body(text=["not", "text"]),
+        reasoning_body(content=12, reasoning_content="The"),
+        reasoning_body(content=None, reasoning_content=12),
+        reasoning_body(content=None, reasoning=["The"]),
+    ],
+)
+def test_non_text_content_without_usable_reasoning_is_contract_violation(body):
+    with pytest.raises(ContractViolation) as excinfo:
+        generate_from(body)
+    assert excinfo.value.raw == body
+
+
 def test_model_info_is_honestly_absent():
     backend = OpenAICompat(
         "http://x:8080/v1", "the-model",

@@ -6,6 +6,11 @@ whether counts are reliably reported is determined empirically during
 calibration (spec §5), so ``caps.reports_counts`` is None here, never
 assumed. ``model_info`` is honestly absent: no metadata access means
 every architecture field is None, not a guess.
+
+Reasoning servers may return ``message.content: null`` with thinking on
+``reasoning_content`` or ``reasoning``. Probes measure the visible
+channel, so that reply is empty text, not a contract violation. Null
+content with no reasoning string is still a violation.
 """
 
 import json
@@ -72,6 +77,19 @@ def _default_get(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> tuple[int, di
     return _read_json(url, None, timeout)
 
 
+_REASONING_KEYS = ("reasoning_content", "reasoning")
+"""Wire names reasoning servers use for the thinking channel.
+
+``reasoning_content`` is the DeepSeek / llama.cpp / LM Studio / Basalt
+name; ``reasoning`` is the vLLM / OpenRouter name. A present string
+(including empty) means the server used that channel.
+"""
+
+
+def _has_reasoning_text(message: dict) -> bool:
+    return any(isinstance(message.get(key), str) for key in _REASONING_KEYS)
+
+
 def _decode_arguments(raw) -> dict | None:
     """Tool arguments come over this wire as a JSON **string**.
 
@@ -132,7 +150,15 @@ class OpenAICompat:
             raise error
         try:
             choice = body["choices"][0]
-            text = choice["message"]["content"]
+            message = choice["message"]
+            if "content" in message:
+                text = message["content"]
+            elif isinstance(message, dict) and _has_reasoning_text(message):
+                # Reasoning-only turn: the content key was omitted, same
+                # visible-channel reading as content: null below.
+                text = ""
+            else:
+                raise KeyError("content")
         except (KeyError, IndexError, TypeError) as exc:
             error = ContractViolation(
                 f"200 from {url} lacks choices[0].message.content"
@@ -140,9 +166,24 @@ class OpenAICompat:
             error.raw = body
             raise error from exc
         if not isinstance(text, str):
-            error = ContractViolation(f"message content from {url} is not text")
-            error.raw = body
-            raise error
+            # Reasoning servers return content: null when the generation
+            # budget is spent on thinking (measured: Basalt Qwen4 with
+            # max_tokens=1, finish_reason=length, reasoning_content set).
+            # Probes measure the VISIBLE channel, so that is empty text,
+            # not a broken 200. Null/non-text with no reasoning string
+            # remains a contract violation.
+            if (
+                text is None
+                and isinstance(message, dict)
+                and _has_reasoning_text(message)
+            ):
+                text = ""
+            else:
+                error = ContractViolation(
+                    f"message content from {url} is not text"
+                )
+                error.raw = body
+                raise error
         usage = body.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         reply = Reply(

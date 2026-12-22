@@ -5,6 +5,18 @@ package version, and states what changed in what the numbers MEAN,
 not just what code moved. A version bump here is a claim about the
 instrument.
 
+## Unreleased
+
+**OpenAI-compat reasoning replies.** A `/chat/completions` 200 whose
+`message.content` is null (or omitted) while `reasoning_content` or
+`reasoning` is a string is now read as empty visible text. Probes
+measure the visible channel, matching the Ollama backend's `think:
+false` rule. The previous parser treated that shape as
+`ContractViolation` (`message content is not text`) and aborted the
+run. Null or non-text content with no reasoning string is still a
+contract violation. The request payload is unchanged: this backend
+still does not send `reasoning_effort`.
+
 ## v0.14 (v1.12): the geometry release
 
 Package 0.13.0 → 0.14.0, profile schema **v10 → v11**. Nothing in this
